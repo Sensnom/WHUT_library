@@ -92,15 +92,18 @@ def main():
                 emit("log", text=self.pending.strip())
             self.pending = ""
 
-    def confirm(candidate, day):
-        emit("confirm", seat={
+    def describe_seat(candidate, day):
+        return {
             "label": str(candidate["seat_label"]),
             "name": str(candidate["seat_name"]),
             "room": str(candidate["room_name"]),
             "date": day,
             "start": seat["to_str"](candidate["start"]),
             "end": seat["to_str"](candidate["end"]),
-        })
+        }
+
+    def confirm(candidate, day):
+        emit("confirm", seat=describe_seat(candidate, day))
         reply = sys.stdin.readline()
         return bool(reply) and json.loads(reply).get("decision") == "accept"
 
@@ -115,6 +118,10 @@ def main():
             else:
                 booked = seat["run"](options.session, options, confirm=confirm)
                 emit("result", result="booked" if booked else "no_booking")
+        except seat["ManualVerificationRequired"] as exc:
+            description = describe_seat(exc.candidate, exc.date) if exc.candidate else None
+            emit("result", result="verification_required", seat=description)
+            print(str(exc))
         except (seat["LoginError"], seat["SeatRateLimitError"], seat["CaptchaError"], OfficialQueryError, ScanCacheError) as exc:
             print(f"❌ {exc}")
             return 1

@@ -66,6 +66,17 @@ def reservation_options(data):
     }
 
 
+def widget_seat_options(data):
+    room_id = data.get("room_id")
+    seat_id = data.get("seat_id")
+    if room_id is None and seat_id is None:
+        return {}
+    if not all(isinstance(value, str) and re.fullmatch(r"[0-9]{1,18}", value)
+               for value in (room_id, seat_id)):
+        raise ValueError("所选座位无效，请重新查询后选择。")
+    return {"room_id": room_id, "seat_id": seat_id}
+
+
 class JobRunner:
     def __init__(self):
         self.lock = Lock()
@@ -75,6 +86,7 @@ class JobRunner:
         self.status = "idle"
         self.pending = None
         self.result = None
+        self.result_seat = None
         self.logs = deque(maxlen=160)
         self.availability = None
         self.availability_version = 0
@@ -105,6 +117,7 @@ class JobRunner:
         return {
             "id": self.id, "kind": self.kind, "status": self.status,
             "pending": self.pending, "result": self.result, "logs": list(self.logs),
+            "result_seat": self.result_seat,
             "availability_version": self.availability_version,
         }
 
@@ -156,7 +169,7 @@ class JobRunner:
             self.id = uuid4().hex
             self.kind = kind
             self.status = "running"
-            self.pending = self.result = None
+            self.pending = self.result = self.result_seat = None
             self.logs.clear()
             if kind == "availability":
                 if not preserve:
@@ -207,6 +220,7 @@ class JobRunner:
             self.pending = {"id": uuid4().hex, "seat": event["seat"]}
         elif event.get("type") == "result":
             self.result = event["result"]
+            self.result_seat = event.get("seat")
         elif event.get("type") == "complete" and self.kind == "availability":
             self.status = "finished"
             self.availability["status"] = "finished"

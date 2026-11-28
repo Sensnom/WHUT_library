@@ -7,12 +7,14 @@ import webbrowser
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from importlib.util import find_spec
 from pathlib import Path
-from threading import Thread
+from threading import Lock, Thread
+from time import monotonic
 
 from .configuration import Configuration
-from .jobs import ROOT, JobRunner, reservation_options
+from .jobs import ROOT, JobRunner, reservation_options, widget_seat_options
 
 DEFAULT_PORT = 8766
+IDLE_SECONDS = 75
 STATIC = Path(__file__).resolve().parent / "static"
 ASSETS = {
     "/": ("index.html", "text/html; charset=utf-8"),
@@ -21,10 +23,76 @@ ASSETS = {
 }
 
 
-def make_server(port, runner, config=None):
+class WorkbenchServer(ThreadingHTTPServer):
+    def __init__(self, address, handler):
+        super().__init__(address, handler)
+        self._activity_lock = Lock()
+        self._last_activity = monotonic()
+        self._active_requests = 0
+        self._exiting = False
+
+    def begin_api_request(self):
+        with self._activity_lock:
+            if self._exiting:
+                return False
+            self._active_requests += 1
+            return True
+
+    def finish_api_request(self):
+        with self._activity_lock:
+            self._last_activity = monotonic()
+            self._active_requests -= 1
+
+    def serve_until_idle(self, runner, *, idle_seconds=IDLE_SECONDS):
+        self.timeout = min(1, idle_seconds)
+        while True:
+            self.handle_request()
+            with self._activity_lock:
+                if self._active_requests or monotonic() - self._last_activity < idle_seconds:
+                    continue
+                if runner.snapshot()["status"] in {"running", "stopping"}:
+                    continue
+                self._exiting = True
+                return
+
+
+def make_server(port, runner, config=None, *, widget_reservations=False):
     config = config if config is not None else Configuration(ROOT / ".env")
+    start_routes = {
+        "/api/start": "reservation", "/api/login": "login", "/api/availability": "availability",
+    }
+    confirm_routes = {"/api/confirm"}
+    if widget_reservations:
+        start_routes["/api/widget/reservation"] = "reservation"
+        confirm_routes.add("/api/widget/reservation/confirm")
+
+    get_routes = {"/api/status", "/api/availability", "/api/config"}
+    post_routes = set(start_routes) | confirm_routes | {"/api/config", "/api/stop"}
 
     class Handler(BaseHTTPRequestHandler):
+        def handle_one_request(self):
+            self.tracked_request = False
+            try:
+                super().handle_one_request()
+            finally:
+                if self.tracked_request:
+                    self.server.finish_api_request()
+
+        def parse_request(self):
+            if not super().parse_request():
+                return False
+            valid_get = self.command == "GET" and self.path in get_routes
+            valid_post = (
+                self.command == "POST" and self.path in post_routes
+                and self.headers.get("Origin") == f"http://127.0.0.1:{self.server.server_port}"
+            )
+            if self.valid_host() and (valid_get or valid_post):
+                if not self.server.begin_api_request():
+                    self.send_json(503, {"error": "工作台已空闲退出，请重新启动。"})
+                    return False
+                self.tracked_request = True
+            return True
+
         def log_message(self, *_):
             pass
 
@@ -50,7 +118,10 @@ def make_server(port, runner, config=None):
             if not self.valid_host():
                 self.send_json(403, {"error": "请使用启动时显示的本地地址。"})
             elif self.path == "/api/status":
-                self.send_json(200, runner.snapshot())
+                state = runner.snapshot()
+                if widget_reservations:
+                    state["widget_reservations"] = True
+                self.send_json(200, state)
             elif self.path == "/api/availability":
                 self.send_json(200, runner.availability_snapshot())
             elif self.path == "/api/config":
@@ -84,10 +155,11 @@ def make_server(port, runner, config=None):
                 if not isinstance(data, dict):
                     raise ValueError("请求格式有误。")
 
-                if self.path in ("/api/start", "/api/login", "/api/availability"):
-                    kind = {"/api/start": "reservation", "/api/login": "login",
-                            "/api/availability": "availability"}[self.path]
+                if self.path in start_routes:
+                    kind = start_routes[self.path]
                     options = reservation_options(data)
+                    if self.path == "/api/widget/reservation":
+                        options.update(widget_seat_options(data))
                     if kind == "availability":
                         step = data.get("time_step", 30)
                         if type(step) is not int or step not in (0, 15, 30):
@@ -106,7 +178,7 @@ def make_server(port, runner, config=None):
                     state = runner.start(command, kind)
                 elif self.path == "/api/config":
                     state = config.save(data)
-                elif self.path == "/api/confirm":
+                elif self.path in confirm_routes:
                     state = runner.confirm(data.get("id"), data.get("decision"))
                 elif self.path == "/api/stop":
                     state = runner.stop(data.get("id"))
@@ -123,7 +195,7 @@ def make_server(port, runner, config=None):
             else:
                 self.send_json(200, state)
 
-    return ThreadingHTTPServer(("127.0.0.1", port), Handler)
+    return WorkbenchServer(("127.0.0.1", port), Handler)
 
 
 def main():
@@ -154,7 +226,7 @@ def main():
         if not args.no_browser:
             Thread(target=webbrowser.open_new_tab, args=(url,), daemon=True).start()
         try:
-            server.serve_forever()
+            server.serve_until_idle(runner)
         except KeyboardInterrupt:
             pass
         finally:

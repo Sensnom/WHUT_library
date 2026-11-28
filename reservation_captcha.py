@@ -14,6 +14,13 @@ class CaptchaError(RuntimeError):
     """Verification did not produce a usable reservation token."""
 
 
+class ManualVerificationRequired(CaptchaError):
+    def __init__(self):
+        super().__init__("官网要求人机验证，请到官网完成预约。")
+        self.candidate = None
+        self.date = None
+
+
 class CaptchaAttemptError(CaptchaError):
     """A fresh challenge may succeed; the reservation task can keep running."""
     def __init__(self, message, *, retry_after=0):
@@ -207,10 +214,11 @@ def drag_distance(images, recognizer, minimum_confidence=0.8):
 
 
 class ReservationCaptcha:
-    def __init__(self, page, api_base, *, recognizer=None):
+    def __init__(self, page, api_base, *, recognizer=None, manual_verification=False):
         self.page = page
         self.api_base = api_base
         self.recognizer = recognizer
+        self.manual_verification = manual_verification
         self.next_challenge_at = 0.0
         self.risk_failures = 0
 
@@ -221,6 +229,8 @@ class ReservationCaptcha:
         try:
             settings = self.settings()
             mode = settings.get('mode')
+            if self.manual_verification and type(mode) not in (int, str):
+                raise CaptchaError('官网未能确认预约验证配置，本次预约已停止。')
             if mode in (0, '0'):
                 return 'capToken'
             if mode in (1, '1'):
@@ -233,6 +243,8 @@ class ReservationCaptcha:
                 settings = self.settings()
             elif mode not in (2, '2'):
                 raise CaptchaError('官网预约验证配置有变化，本次预约已停止。')
+            if self.manual_verification:
+                raise ManualVerificationRequired()
             if not settings.get('publicKey') or not settings.get('username'):
                 raise CaptchaError('官网预约验证配置不完整。')
             return self.solve(settings)

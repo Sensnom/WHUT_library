@@ -42,7 +42,9 @@ from pathlib import Path
 from threading import Lock, local
 from urllib.parse import quote, urlsplit
 
-from reservation_captcha import CaptchaAttemptError, CaptchaError, ReservationCaptcha
+from reservation_captcha import (
+    CaptchaAttemptError, CaptchaError, ManualVerificationRequired, ReservationCaptcha,
+)
 
 # ============================================================
 # 配置常量
@@ -474,7 +476,7 @@ def parse_timeline_range(label):
     return to_minutes(start_str), to_minutes(end_str)
 
 
-def find_candidate(api, room, date_str, target_start, target_end, min_duration=0):
+def find_candidate(api, room, date_str, target_start, target_end, min_duration=0, *, seat_id=None):
     """在指定房间找符合条件的空闲座位，但不提交预约。
 
     min_duration > 0 时，只返回时长 >= min_duration 分钟的座位；
@@ -499,6 +501,7 @@ def find_candidate(api, room, date_str, target_start, target_end, min_duration=0
     free_candidates = [
         (sid, info) for sid, info in seats["data"].items()
         if info.get("status") == "FREE" and info.get("label") not in BLACKLIST
+        and (seat_id is None or str(info.get("id")) == str(seat_id))
     ]
     if not free_candidates:
         return None, None
@@ -541,7 +544,12 @@ def find_candidate(api, room, date_str, target_start, target_end, min_duration=0
 
 def book_candidate(api, candidate, date_str):
     """提交预约。"""
-    cap_token = api.captcha.token(api) if api.captcha is not None else "capToken"
+    try:
+        cap_token = api.captcha.token(api) if api.captcha is not None else "capToken"
+    except ManualVerificationRequired as exc:
+        exc.candidate = candidate
+        exc.date = date_str
+        raise
     resp = api.post(
         f"frontApi/make/freeBook/{candidate['seat_id']}/{date_str}/{candidate['start']}/{candidate['end']}?capToken={quote(cap_token, safe='')}",
     )
@@ -561,7 +569,9 @@ def book_candidate(api, candidate, date_str):
 def run(session, args, *, confirm=None):
     login = SeatLogin(session)
     with login.browser_page(on_page=prepare_reservation_page) as (page, token):
-        captcha = ReservationCaptcha(page, API_BASE)
+        captcha = ReservationCaptcha(
+            page, API_BASE, manual_verification=getattr(args, "manual_verification", False),
+        )
 
         def refresh(expired_token):
             captcha.page, token = login.renew_page(captcha.page, expired_token, on_page=prepare_reservation_page)
@@ -575,6 +585,12 @@ def run_reservation(api, args, confirm):
     date_str = args.date or date.today().isoformat()
 
     rooms = get_rooms(api, date_str, args.floor)
+    selected_room = getattr(args, "room_id", None)
+    selected_seat = getattr(args, "seat_id", None)
+    if selected_room is not None:
+        rooms = [room for room in rooms if str(room["id"]) == selected_room]
+        if not rooms:
+            print("指定座位所在的阅览室当前不可预约。")
     if not rooms:
         return
 
@@ -606,7 +622,10 @@ def run_reservation(api, args, confirm):
         round_started = time.monotonic()
         verification_retry_after = None
         room = random.choice(rooms)  # 多房间时随机选
-        success, result = find_candidate(api, room, date_str, start, end, min_duration=required_duration)
+        selection = {"seat_id": selected_seat} if selected_seat is not None else {}
+        success, result = find_candidate(
+            api, room, date_str, start, end, min_duration=required_duration, **selection,
+        )
 
         if success:
             candidate = result
